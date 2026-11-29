@@ -1,6 +1,2 @@
 @echo off
-cd /d "%~dp0"
-set "VRPATHREG=C:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64\vrpathreg.exe"
-"%VRPATHREG%" removedriver "%CD%"
-"%VRPATHREG%" show
-pause
+call "%~dp0scripts\manage_driver.bat" removedriver %*
