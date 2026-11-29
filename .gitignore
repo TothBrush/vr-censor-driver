@@ -1,0 +1,24 @@
+# Build outputs and compiler intermediates (rebuilt via build.bat)
+build/
+bin/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.exe
+*.dll
+
+# Runtime logs
+*.log
+
+# External dependencies (clone ValveSoftware/openvr into third_party/openvr to build)
+third_party/
+
+# IDE / OS files
+.vs/
+*.user
+*.suo
+Thumbs.db
+desktop.ini

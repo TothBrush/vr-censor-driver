@@ -1,0 +1,8 @@
+{
+	"alwaysActivate": true,
+	"name": "censor_display",
+	"redirectsDisplay": true,
+	"hmd_presence": [
+		"*.*"
+	]
+}
