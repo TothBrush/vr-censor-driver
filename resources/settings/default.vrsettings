@@ -2,7 +2,7 @@
 	"driver_censor_display": {
 		"serialNumber": "CD-001",
 		"modelNumber": "Censor Virtual Display",
-		"additionalLatencyInSeconds": 0.012,
+		"additionalLatencyInSeconds": 0.002,
 		"displayWidth": 2880,
 		"displayHeight": 1600,
 		"displayRefreshRateNumerator": 0,

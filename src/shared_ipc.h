@@ -31,11 +31,9 @@ namespace censor_ipc
 
         volatile LONG shutdown;
         volatile uint64_t frameSeq;
-        volatile double targetVsyncSec;
 
-        // Updated by censor_display.exe after Present
+        // Updated by censor_display.exe from Monitor DXGI frame statistics
         volatile double lastVsyncSec;
-        volatile uint32_t vsyncCounter;
     };
 
     inline uint64_t QueryQpcNow()

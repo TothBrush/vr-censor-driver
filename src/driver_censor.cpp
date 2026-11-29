@@ -138,8 +138,9 @@ public:
         if (m_serial[0] == '\0') strcpy_s(m_serial, "CD-001");
         if (m_model[0] == '\0') strcpy_s(m_model, "Censor Virtual Display");
 
-        m_additionalLatencySec = (std::max)(0.0f, vr::VRSettings()->GetFloat(kSection, "additionalLatencyInSeconds"));
-        if (m_additionalLatencySec <= 0.0f) m_additionalLatencySec = 0.012f;
+        vr::EVRSettingsError setErr = vr::VRSettingsError_None;
+        float cfgLatency = vr::VRSettings()->GetFloat(kSection, "additionalLatencyInSeconds", &setErr);
+        m_additionalLatencySec = (setErr == vr::VRSettingsError_None && cfgLatency >= 0.0f) ? cfgLatency : 0.002f;
 
         int32_t cfgW = vr::VRSettings()->GetInt32(kSection, "displayWidth");
         int32_t cfgH = vr::VRSettings()->GetInt32(kSection, "displayHeight");
@@ -169,7 +170,9 @@ public:
         m_adapterLuid = match.adapterLuid;
         uint32_t refreshNum = (cfgHzNum > 0) ? static_cast<uint32_t>(cfgHzNum) : match.refreshHz;
         uint32_t refreshDen = static_cast<uint32_t>(cfgHzDen);
-        m_frameIntervalSec = static_cast<double>(refreshDen) / static_cast<double>(refreshNum);
+        m_desktopIntervalSec = 1.0 / static_cast<double>(match.refreshHz);
+        m_hmdIntervalSec = static_cast<double>(refreshDen) / static_cast<double>(refreshNum);
+        m_hzLockedFromConfig = (cfgHzNum > 0);
 
         DriverLog("CensorDisplay: Found %ux%u at (%d,%d) @ %u/%u Hz on %s",
             match.width, match.height, match.x, match.y, refreshNum, refreshDen, match.adapterName.c_str());
@@ -371,12 +374,11 @@ public:
             return;
         }
 
-        // Copy 1x1 pixel so WaitForPresent can wait for compositor GPU rendering completion
+        // Copy 1x1 pixel so WaitForPresent can wait for compositor GPU rendering completion,
+        // and copy the full stereo texture to the shared relay texture in one GPU flush
         D3D11_BOX box{0, 0, 0, 1, 1, 1};
         m_context->CopySubresourceRegion(m_flushTex, 0, 0, 0, 0, srcTex, 0, &box);
-        m_context->Flush();
 
-        // Copy full stereo texture on GPU to our shared relay texture
         IDXGIKeyedMutex* relayMutex = nullptr;
         if (SUCCEEDED(m_relayTex->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&relayMutex))))
         {
@@ -387,6 +389,10 @@ public:
                 relayMutex->ReleaseSync(0);
             }
             relayMutex->Release();
+        }
+        else
+        {
+            m_context->Flush();
         }
 
         if (srcMutex)
@@ -410,37 +416,48 @@ public:
             }
         }
 
-        m_state->targetVsyncSec = m_lastVirtualVsyncSec + m_additionalLatencySec;
+        // Wake censor_display.exe immediately after compositor GPU copy completes
         m_state->frameSeq += 1;
         if (m_hNewFrameEvent)
             SetEvent(m_hNewFrameEvent);
 
-        double hwLastVsync = 0.0;
-        uint32_t hwVsyncCount = 0;
-        if (m_hTimingMutex && WaitForSingleObject(m_hTimingMutex, 2) == WAIT_OBJECT_0)
-        {
-            hwLastVsync = m_state->lastVsyncSec;
-            hwVsyncCount = m_state->vsyncCounter;
-            ReleaseMutex(m_hTimingMutex);
-        }
-
-        const double virtualRefSec = hwLastVsync - m_additionalLatencySec;
-        const int32_t refDeltaFrames = (hwLastVsync > 0.0)
-            ? static_cast<int32_t>(std::round((m_lastVirtualVsyncSec - virtualRefSec) / m_frameIntervalSec))
-            : 0;
-        if (hwLastVsync > 0.0)
-        {
-            m_lastVirtualVsyncSec = virtualRefSec + m_frameIntervalSec * refDeltaFrames;
-        }
+        SyncHmdFrequencyIfAvailable();
 
         const double nowSec = censor_ipc::NowSeconds(m_qpcBase, m_qpcFreq);
-        int32_t nextFrames = static_cast<int32_t>((nowSec - m_lastVirtualVsyncSec) / m_frameIntervalSec);
-        nextFrames = (std::max)(nextFrames, 0) + 1;
+        if (!m_timingInit)
+        {
+            m_lastVirtualVsyncSec = nowSec + m_hmdIntervalSec;
+            m_virtualVsyncCounter = 1;
+            m_timingInit = true;
+            return;
+        }
 
-        m_lastVirtualVsyncSec += m_frameIntervalSec * nextFrames;
-        m_virtualVsyncCounter = (hwLastVsync > 0.0)
-            ? static_cast<uint64_t>((std::max)(0LL, static_cast<long long>(hwVsyncCount) + refDeltaFrames + nextFrames))
-            : (m_virtualVsyncCounter + nextFrames);
+        // Gently align phase toward real monitor VBlank only when desktop and HMD rates match,
+        // without touching the strictly monotonic virtual vsync counter
+        if (std::abs(m_desktopIntervalSec - m_hmdIntervalSec) < 0.0002)
+        {
+            double hwLastVsync = 0.0;
+            if (m_hTimingMutex && WaitForSingleObject(m_hTimingMutex, 0) == WAIT_OBJECT_0)
+            {
+                hwLastVsync = m_state->lastVsyncSec;
+                ReleaseMutex(m_hTimingMutex);
+            }
+            if (hwLastVsync > 0.0)
+            {
+                const double targetPhaseSec = hwLastVsync - m_additionalLatencySec;
+                const double cycles = std::round((m_lastVirtualVsyncSec - targetPhaseSec) / m_hmdIntervalSec);
+                const double phaseErr = (targetPhaseSec + cycles * m_hmdIntervalSec) - m_lastVirtualVsyncSec;
+                const double maxNudge = 0.00025;
+                const double nudge = (std::max)(-maxNudge, (std::min)(maxNudge, phaseErr * 0.1));
+                m_lastVirtualVsyncSec += nudge;
+            }
+        }
+
+        int64_t advance = static_cast<int64_t>(std::floor((nowSec - m_lastVirtualVsyncSec) / m_hmdIntervalSec)) + 1;
+        if (advance < 1) advance = 1;
+
+        m_lastVirtualVsyncSec += m_hmdIntervalSec * static_cast<double>(advance);
+        m_virtualVsyncCounter += static_cast<uint64_t>(advance);
     }
 
     bool GetTimeSinceLastVsync(float* pfSecondsSinceLastVsync, uint64_t* pulFrameCounter) override
@@ -454,6 +471,26 @@ public:
     }
 
 private:
+    void SyncHmdFrequencyIfAvailable()
+    {
+        if (m_hzLockedFromConfig || m_hmdHzSynced || !vr::VRProperties())
+            return;
+
+        vr::PropertyContainerHandle_t hmdContainer =
+            vr::VRProperties()->TrackedDeviceToPropertyContainer(vr::k_unTrackedDeviceIndex_Hmd);
+        if (hmdContainer == vr::k_ulInvalidPropertyContainer)
+            return;
+
+        vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+        float hmdHz = vr::VRProperties()->GetFloatProperty(hmdContainer, vr::Prop_DisplayFrequency_Float, &err);
+        if (err == vr::TrackedProp_Success && hmdHz >= 30.0f && hmdHz <= 240.0f)
+        {
+            m_hmdIntervalSec = 1.0 / static_cast<double>(hmdHz);
+            m_hmdHzSynced = true;
+            DriverLog("CensorDisplay: Synced virtual vsync rate to HMD Prop_DisplayFrequency_Float=%.2f Hz", hmdHz);
+        }
+    }
+
     struct SharedTexEntry
     {
         HANDLE handle;
@@ -543,10 +580,14 @@ private:
     uint32_t m_objectId = vr::k_unTrackedDeviceIndexInvalid;
     char m_serial[128]{};
     char m_model[128]{};
-    float m_additionalLatencySec = 0.012f;
+    float m_additionalLatencySec = 0.002f;
     uint64_t m_adapterLuid = 0;
 
-    double m_frameIntervalSec = 1.0 / 90.0;
+    double m_desktopIntervalSec = 1.0 / 90.0;
+    double m_hmdIntervalSec = 1.0 / 90.0;
+    bool m_hzLockedFromConfig = false;
+    bool m_hmdHzSynced = false;
+    bool m_timingInit = false;
     uint64_t m_qpcFreq = 0;
     uint64_t m_qpcBase = 0;
     double m_lastVirtualVsyncSec = 0.0;

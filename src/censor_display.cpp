@@ -3,15 +3,18 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <mmsystem.h>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "winmm.lib")
 
 namespace
 {
@@ -175,7 +178,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
             scDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             scDesc.SampleDesc.Count = 1;
             scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            scDesc.BufferCount = 2;
+            scDesc.BufferCount = 3; // triple-buffered flip-discard so Present(0, 0) never stalls on DWM
             scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
             scDesc.Scaling = DXGI_SCALING_STRETCH;
             scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -325,119 +328,105 @@ float4 PSMain(VSOut i) : SV_TARGET {
         {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
-            // Initial clear + present to prime vsync stats (dark blue briefly so we can tell presenter initialized)
+            // Initial clear + non-blocking flip to initialize swapchain without Sleep stalls
             const float clearCol[4] = {0.0f, 0.05f, 0.12f, 1.0f};
             m_context->ClearRenderTargetView(m_rtvLinear, clearCol);
-            HRESULT hrPres = m_swapChain->Present(1, 0);
+            HRESULT hrPres = m_swapChain->Present(0, 0);
             AppLog("Initial Present hr=0x%08X", static_cast<unsigned>(hrPres));
-            RecordVsync();
+            SampleVsyncTimestamp();
 
             uint64_t drawnFrames = 0;
             uint64_t lockFails = 0;
+            uint64_t lastDrawnSeq = 0;
             while (!m_exiting)
             {
-                DWORD waitRes = WaitForSingleObject(m_hNewFrame, 100);
+                // Draw immediately if a newer frame arrived while we were presenting
+                if (m_state->frameSeq == lastDrawnSeq)
+                {
+                    WaitForSingleObject(m_hNewFrame, 50);
+                }
                 if (m_exiting || m_state->shutdown)
                 {
                     PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
                     break;
                 }
-                if (waitRes != WAIT_OBJECT_0)
+
+                const uint64_t curSeq = m_state->frameSeq;
+                if (curSeq == lastDrawnSeq)
                     continue;
 
                 EnsureSharedView();
-                if (m_sharedTex && m_srv)
+                if (!m_sharedTex || !m_srv)
+                    continue;
+
+                IDXGIKeyedMutex* km = nullptr;
+                bool locked = false;
+                if (SUCCEEDED(m_sharedTex->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&km))))
                 {
-                    IDXGIKeyedMutex* km = nullptr;
-                    bool locked = false;
-                    if (SUCCEEDED(m_sharedTex->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&km))))
+                    HRESULT hrLock = km->AcquireSync(0, 10);
+                    locked = (hrLock == S_OK);
+                    if (!locked)
                     {
-                        HRESULT hrLock = km->AcquireSync(0, 10);
-                        locked = (hrLock == S_OK);
-                        if (!locked)
-                        {
-                            lockFails++;
-                            if (lockFails <= 5 || lockFails % 120 == 0)
-                                AppLog("AcquireSync failed hr=0x%08X (count=%llu)", static_cast<unsigned>(hrLock), static_cast<unsigned long long>(lockFails));
-                        }
+                        lockFails++;
+                        if (lockFails <= 5 || lockFails % 120 == 0)
+                            AppLog("AcquireSync failed hr=0x%08X (count=%llu)", static_cast<unsigned>(hrLock), static_cast<unsigned long long>(lockFails));
                     }
-
-                    if (locked || !km)
-                    {
-                        ID3D11RenderTargetView* rtv = m_srcIsSrgb ? m_rtvSrgb : m_rtvLinear;
-                        m_context->OMSetRenderTargets(1, &rtv, nullptr);
-
-                        D3D11_VIEWPORT vp{};
-                        vp.Width = static_cast<float>(m_state->displayW);
-                        vp.Height = static_cast<float>(m_state->displayH);
-                        vp.MaxDepth = 1.0f;
-                        m_context->RSSetViewports(1, &vp);
-
-                        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                        m_context->IASetInputLayout(nullptr);
-                        m_context->VSSetShader(m_vs, nullptr, 0);
-                        m_context->PSSetShader(m_ps, nullptr, 0);
-                        m_context->PSSetShaderResources(0, 1, &m_srv);
-                        m_context->PSSetSamplers(0, 1, &m_sampler);
-                        m_context->Draw(3, 0);
-
-                        ID3D11ShaderResourceView* nullSrv[1] = {nullptr};
-                        m_context->PSSetShaderResources(0, 1, nullSrv);
-                        m_context->Flush();
-
-                        if (locked && km) km->ReleaseSync(0);
-                        drawnFrames++;
-                        if (drawnFrames == 1 || drawnFrames % 300 == 0)
-                            AppLog("Drawn frame #%llu", static_cast<unsigned long long>(drawnFrames));
-                    }
-                    SafeRelease(km);
                 }
 
-                // Wait until target vsync window (capped at 12ms so we never stall)
-                const double targetSec = m_state->targetVsyncSec;
-                const double nowSec = censor_ipc::NowSeconds(m_state->qpcBaseTicks, m_state->qpcFreq);
-                const double waitSec = targetSec - nowSec;
-                if (waitSec > 0.001 && waitSec < 0.012)
+                if (locked || !km)
                 {
-                    Sleep(static_cast<DWORD>(waitSec * 1000.0));
-                }
+                    ID3D11RenderTargetView* rtv = m_srcIsSrgb ? m_rtvSrgb : m_rtvLinear;
+                    m_context->OMSetRenderTargets(1, &rtv, nullptr);
 
-                m_swapChain->Present(1, 0);
-                RecordVsync();
+                    D3D11_VIEWPORT vp{};
+                    vp.Width = static_cast<float>(m_state->displayW);
+                    vp.Height = static_cast<float>(m_state->displayH);
+                    vp.MaxDepth = 1.0f;
+                    m_context->RSSetViewports(1, &vp);
+
+                    m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    m_context->IASetInputLayout(nullptr);
+                    m_context->VSSetShader(m_vs, nullptr, 0);
+                    m_context->PSSetShader(m_ps, nullptr, 0);
+                    m_context->PSSetShaderResources(0, 1, &m_srv);
+                    m_context->PSSetSamplers(0, 1, &m_sampler);
+                    m_context->Draw(3, 0);
+
+                    ID3D11ShaderResourceView* nullSrv[1] = {nullptr};
+                    m_context->PSSetShaderResources(0, 1, nullSrv);
+                    m_context->Flush();
+
+                    if (locked && km) km->ReleaseSync(0);
+
+                    // Present immediately with FLIP_DISCARD so DWM picks the newest frame at scanout
+                    m_swapChain->Present(0, 0);
+                    lastDrawnSeq = curSeq;
+                    SampleVsyncTimestamp();
+
+                    drawnFrames++;
+                    if (drawnFrames == 1 || drawnFrames % 600 == 0)
+                        AppLog("Drawn frame #%llu", static_cast<unsigned long long>(drawnFrames));
+                }
+                SafeRelease(km);
             }
+            AppLog("RenderLoop exiting (drawn=%llu lockFails=%llu)", static_cast<unsigned long long>(drawnFrames), static_cast<unsigned long long>(lockFails));
         }
 
-        void RecordVsync()
+        void SampleVsyncTimestamp()
         {
-            double vsyncSec = censor_ipc::NowSeconds(m_state->qpcBaseTicks, m_state->qpcFreq);
-            uint32_t refreshCount = m_fallbackCount++;
-
-            UINT lastPresent = 0;
+            // Non-blocking DWM/DXGI sample; never Sleep() inside presenter loop
             DXGI_FRAME_STATISTICS stats{};
-            if (SUCCEEDED(m_swapChain->GetLastPresentCount(&lastPresent)))
-            {
-                for (int tries = 0; tries < 2; ++tries)
-                {
-                    if (SUCCEEDED(m_swapChain->GetFrameStatistics(&stats)) && stats.SyncRefreshCount > 0)
-                    {
-                        if (stats.PresentCount >= lastPresent)
-                        {
-                            vsyncSec = censor_ipc::QpcTicksToSeconds(
-                                static_cast<uint64_t>(stats.SyncQPCTime.QuadPart),
-                                m_state->qpcBaseTicks,
-                                m_state->qpcFreq);
-                            refreshCount = stats.SyncRefreshCount;
-                            break;
-                        }
-                    }
-                    Sleep(1);
-                }
-            }
+            if (FAILED(m_swapChain->GetFrameStatistics(&stats)) || stats.SyncQPCTime.QuadPart <= 0)
+                return;
 
-            if (m_hTimingMutex && WaitForSingleObject(m_hTimingMutex, 2) == WAIT_OBJECT_0)
+            const double vsyncSec = censor_ipc::QpcTicksToSeconds(
+                static_cast<uint64_t>(stats.SyncQPCTime.QuadPart),
+                m_state->qpcBaseTicks,
+                m_state->qpcFreq);
+
+            if (m_hTimingMutex && WaitForSingleObject(m_hTimingMutex, 0) == WAIT_OBJECT_0)
             {
                 m_state->lastVsyncSec = vsyncSec;
-                m_state->vsyncCounter = refreshCount;
                 ReleaseMutex(m_hTimingMutex);
             }
         }
@@ -463,7 +452,6 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
         std::atomic<bool> m_exiting{false};
         std::thread m_thread;
-        uint32_t m_fallbackCount = 1;
     };
 }
 
@@ -542,6 +530,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
         return 5;
     }
 
+    timeBeginPeriod(1);
     app.Start();
 
     MSG msg{};
@@ -554,6 +543,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     app.Stop();
     AppLog("censor_display exiting cleanly");
     if (g_logFile) fclose(g_logFile);
+    timeEndPeriod(1);
     CloseHandle(hNewFrame);
     CloseHandle(hMutex);
     UnmapViewOfFile(state);

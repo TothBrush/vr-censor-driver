@@ -47,7 +47,7 @@ In SteamVR's normal **Extended Mode** (`Direct Display Mode` disabled), `vrcompo
    ```
 
 2. In SteamVR settings, turn **OFF** **Direct Display Mode** (**Developer → Disable Direct Display Mode**) so Windows sees your headset as an Extended Mode monitor.
-   - Make sure the HMD monitor matches the configured resolution (`2880x1600` by default for Valve Index).
+   - Make sure the HMD monitor matches the configured resolution (`2880x1600` by default for Valve Index). Setting the headset monitor to **90 Hz** in Windows Display Settings is recommended so desktop scanout matches SteamVR's Extended Mode rate 1:1.
 3. **Close SteamVR**, then run:
 
    ```bat
@@ -72,7 +72,7 @@ Settings live in `resources\settings\default.vrsettings` under `"driver_censor_d
 | `displayHeight` | `1600` | Extended Mode desktop height to match (pixels) |
 | `displayRefreshRateNumerator` | `0` | Refresh numerator (`0` = auto-detect from Windows display mode) |
 | `displayRefreshRateDenominator` | `1` | Refresh denominator |
-| `additionalLatencyInSeconds` | `0.012` | Extra pose prediction offset reported to compositor |
+| `additionalLatencyInSeconds` | `0.002` | Extra pose prediction offset reported to compositor |
 
 ## Uninstall / Revert to Direct Mode
 
