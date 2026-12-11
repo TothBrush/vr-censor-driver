@@ -1,5 +1,25 @@
 # vr-censor-driver
 
+## What This Is (In Plain English)
+
+This SteamVR driver lets you run **Windows desktop screen-censoring / overlay apps** (like real-time AI censor bars) **directly inside a wired PCVR headset** without modifying VR games or triggering Easy Anti-Cheat.
+
+Normally, if you try to put any Windows overlay on top of a headset screen, SteamVR immediately aborts with **`Headset Error (-202)`** because SteamVR locks the headset display in exclusive fullscreen. This driver avoids that by showing the headset's left/right image inside a normal borderless Windows window (`Censor VR Display`) positioned on your headset's Extended Mode monitor—so a desktop censor app can read that window and draw censor boxes right on top of what your eyes see.
+
+## Will This Work With My Headset?
+
+**Only for wired PCVR headsets connected via DisplayPort or HDMI that support SteamVR Extended Mode** (*Disable Direct Display Mode* in SteamVR Developer settings).
+
+| Headset Type | Works? | Notes |
+| --- | --- | --- |
+| **Valve Index** | **Yes (Tested)** | Works out of the box with the default `2880x1600` settings. |
+| **Other wired DisplayPort / HDMI SteamVR headsets** (HTC Vive, Vive Pro / Pro 2, Bigscreen Beyond / Beyond 2, etc.) | **Should work (requires Extended Mode + resolution edit)** | Disable Direct Display Mode in SteamVR, check the headset monitor's resolution in Windows Display Settings, and set `displayWidth` / `displayHeight` in `resources\settings\default.vrsettings` (or `steamvr.vrsettings`) to match. *(Note: Only Valve Index has been directly tested; some GPU drivers or DSC headsets may behave differently in Extended Mode.)* |
+| **Standalone / USB / Wi-Fi headsets** (Meta Quest 2 / Quest 3 / Quest 3S / Quest Pro via Link, Air Link, Virtual Desktop, Steam Link; PICO; etc.) | **No** | These headsets stream compressed video over USB or Wi-Fi rather than acting as a Windows DisplayPort/HDMI monitor. There is no Windows Extended Mode display for this driver to attach to. |
+
+---
+
+## How It Works (Technical Summary)
+
 OpenVR `DisplayRedirect` (`IVRVirtualDisplay`) driver and borderless Direct3D 11 presenter window for running desktop screen-overlay applications (such as real-time AI censor overlays) inside **Extended Mode** VR headsets on Windows without triggering SteamVR `Headset Error (-202)` and without hooking or modifying VR games (EAC-safe).
 
 ## Why this exists
@@ -16,11 +36,16 @@ In SteamVR's normal **Extended Mode** (`Direct Display Mode` disabled), `vrcompo
 ## Requirements
 
 - **Windows 10 / 11** (64-bit)
-- **SteamVR** (with **Direct Display Mode disabled**)
-- **Visual Studio** or **Visual Studio Build Tools** with the Desktop C++ (`x64`) workload (for building from source)
-- **OpenVR SDK** headers ([ValveSoftware/openvr](https://github.com/ValveSoftware/openvr))
+- **SteamVR** with a **wired DisplayPort / HDMI headset** and **Direct Display Mode disabled**
+- *(Only if building from source)* **Visual Studio** or **Visual Studio Build Tools** with the Desktop C++ (`x64`) workload and **OpenVR SDK** headers ([ValveSoftware/openvr](https://github.com/ValveSoftware/openvr))
 
-## Build
+## Quick Start (Prebuilt Release)
+
+1. Download and extract the release `.zip` (for example `vr-censor-driver-v1.1-win64.zip`) to a permanent folder.
+2. If you are **not** on a `2880x1600` headset (e.g., Valve Index / Vive Pro), edit `resources\settings\default.vrsettings` and set `displayWidth` and `displayHeight` to match your headset monitor's Extended Mode resolution in Windows Display Settings.
+3. Follow the **Install & Usage** steps below (skip **Build from Source**).
+
+## Build from Source
 
 1. Clone the OpenVR SDK into `third_party\openvr`:
 

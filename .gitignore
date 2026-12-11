@@ -1,6 +1,7 @@
 # Build outputs and compiler intermediates (rebuilt via build.bat)
 build/
 bin/
+releases/
 *.obj
 *.lib
 *.exp

@@ -39,7 +39,7 @@ if not exist "bin\win64" mkdir "bin\win64"
 if not exist "build" mkdir "build"
 
 echo Building driver_censor_display.dll...
-cl /nologo /O2 /EHsc /std:c++17 /LD ^
+cl /nologo /O2 /MT /EHsc /std:c++17 /LD ^
     /I"third_party\openvr\headers" /I"src" ^
     "src\driver_censor.cpp" ^
     /Fo"build\driver_censor.obj" ^
@@ -48,7 +48,7 @@ cl /nologo /O2 /EHsc /std:c++17 /LD ^
 if errorlevel 1 exit /b 1
 
 echo Building censor_display.exe...
-cl /nologo /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE ^
+cl /nologo /O2 /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE ^
     /I"src" ^
     "src\censor_display.cpp" ^
     /Fo"build\censor_display.obj" ^
