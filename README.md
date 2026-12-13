@@ -41,7 +41,7 @@ In SteamVR's normal **Extended Mode** (`Direct Display Mode` disabled), `vrcompo
 
 ## Quick Start (Prebuilt Release)
 
-1. Download and extract the release `.zip` (for example `vr-censor-driver-v1.1-win64.zip`) to a permanent folder.
+1. Download and extract the release `.zip` (for example `vr-censor-driver-v1.2-win64.zip`) to a permanent folder.
 2. If you are **not** on a `2880x1600` headset (e.g., Valve Index / Vive Pro), edit `resources\settings\default.vrsettings` and set `displayWidth` and `displayHeight` to match your headset monitor's Extended Mode resolution in Windows Display Settings.
 3. Follow the **Install & Usage** steps below (skip **Build from Source**).
 

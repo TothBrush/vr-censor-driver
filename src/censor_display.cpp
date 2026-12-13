@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #pragma comment(lib, "d3d11.lib")
@@ -23,30 +25,41 @@ namespace
     void OpenLog()
     {
         wchar_t path[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH)
+        {
+            OutputDebugStringA("censor_display: GetModuleFileNameW failed\n");
+            return;
+        }
         wchar_t* slash = wcsrchr(path, L'\\');
-        if (slash) wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>((slash + 1) - path), L"censor_display.log");
-        _wfopen_s(&g_logFile, path, L"w");
+        if (slash)
+        {
+            wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>((slash + 1) - path), L"censor_display.log");
+        }
+        if (_wfopen_s(&g_logFile, path, L"w") != 0 || !g_logFile)
+        {
+            g_logFile = nullptr;
+            OutputDebugStringA("censor_display: failed to open censor_display.log\n");
+        }
     }
 
     void AppLog(const char* fmt, ...)
     {
-        if (!g_logFile) return;
+        char buf[1024];
         va_list args;
         va_start(args, fmt);
-        vfprintf(g_logFile, fmt, args);
+        vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, args);
         va_end(args);
-        fprintf(g_logFile, "\n");
-        fflush(g_logFile);
-    }
 
-    template <typename T>
-    void SafeRelease(T*& ptr)
-    {
-        if (ptr)
+        if (g_logFile)
         {
-            ptr->Release();
-            ptr = nullptr;
+            fprintf(g_logFile, "%s\n", buf);
+            fflush(g_logFile);
+        }
+        else
+        {
+            OutputDebugStringA(buf);
+            OutputDebugStringA("\n");
         }
     }
 
@@ -102,47 +115,71 @@ float4 PSMain(VSOut i) : SV_TARGET {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    IDXGIAdapter1* FindAdapterForPoint(IDXGIFactory1* factory, int32_t x, int32_t y)
+    IDXGIAdapter1* FindAdapterForPoint(IDXGIFactory1* factory, int32_t x, int32_t y, uint32_t targetW, uint32_t targetH)
     {
+        IDXGIAdapter1* posFallback = nullptr;
         IDXGIAdapter1* adapter = nullptr;
-        for (UINT ai = 0; factory->EnumAdapters1(ai, &adapter) != DXGI_ERROR_NOT_FOUND; ++ai)
+        for (UINT ai = 0; SUCCEEDED(factory->EnumAdapters1(ai, &adapter)) && adapter; ++ai)
         {
             IDXGIOutput* output = nullptr;
-            for (UINT oi = 0; adapter->EnumOutputs(oi, &output) != DXGI_ERROR_NOT_FOUND; ++oi)
+            for (UINT oi = 0; SUCCEEDED(adapter->EnumOutputs(oi, &output)) && output; ++oi)
             {
                 DXGI_OUTPUT_DESC od{};
-                if (SUCCEEDED(output->GetDesc(&od)))
+                if (SUCCEEDED(output->GetDesc(&od)) && od.AttachedToDesktop)
                 {
                     if (od.DesktopCoordinates.left == x && od.DesktopCoordinates.top == y)
                     {
-                        output->Release();
-                        return adapter;
+                        const uint32_t ow = static_cast<uint32_t>(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
+                        const uint32_t oh = static_cast<uint32_t>(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
+                        if ((targetW == 0 && targetH == 0) || (ow == targetW && oh == targetH))
+                        {
+                            censor_ipc::SafeRelease(output);
+                            censor_ipc::SafeRelease(posFallback);
+                            return adapter;
+                        }
+                        if (!posFallback)
+                        {
+                            posFallback = adapter;
+                            posFallback->AddRef();
+                        }
                     }
                 }
-                output->Release();
+                censor_ipc::SafeRelease(output);
             }
-            adapter->Release();
+            censor_ipc::SafeRelease(adapter);
+        }
+        if (posFallback)
+        {
+            AppLog("FindAdapterForPoint: using position-only adapter match for (%d,%d)", x, y);
+            return posFallback;
         }
         // Fallback to adapter 0
-        factory->EnumAdapters1(0, &adapter);
+        if (FAILED(factory->EnumAdapters1(0, &adapter)))
+        {
+            AppLog("FindAdapterForPoint: fallback EnumAdapters1(0) failed; using default hardware device");
+            return nullptr;
+        }
+        AppLog("FindAdapterForPoint: no attached output matched (%d,%d); falling back to adapter 0", x, y);
         return adapter;
     }
 
     class PresenterApp
     {
     public:
-        bool Init(HWND hwnd, censor_ipc::SharedDisplayState* state, HANDLE hNewFrame, HANDLE hMutex)
+        bool Init(HWND hwnd, censor_ipc::SharedDisplayState* state, HANDLE hNewFrame, HANDLE hMutex, HANDLE hParentProcess)
         {
             m_hwnd = hwnd;
             m_state = state;
             m_hNewFrame = hNewFrame;
             m_hTimingMutex = hMutex;
+            m_hParentProcess = hParentProcess;
 
             IDXGIFactory1* factory1 = nullptr;
             if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory1))))
                 return false;
 
-            IDXGIAdapter1* adapter = FindAdapterForPoint(factory1, m_state->displayX, m_state->displayY);
+            IDXGIAdapter1* adapter = FindAdapterForPoint(
+                factory1, m_state->displayX, m_state->displayY, m_state->displayW, m_state->displayH);
             D3D_FEATURE_LEVEL fl{};
             HRESULT hr = D3D11CreateDevice(
                 adapter,
@@ -155,17 +192,17 @@ float4 PSMain(VSOut i) : SV_TARGET {
                 &m_device,
                 &fl,
                 &m_context);
-            SafeRelease(adapter);
+            censor_ipc::SafeRelease(adapter);
             if (FAILED(hr) || !m_device || !m_context)
             {
                 AppLog("D3D11CreateDevice failed hr=0x%08X", static_cast<unsigned>(hr));
-                SafeRelease(factory1);
+                censor_ipc::SafeRelease(factory1);
                 return false;
             }
 
             IDXGIFactory2* factory2 = nullptr;
             hr = factory1->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2));
-            SafeRelease(factory1);
+            censor_ipc::SafeRelease(factory1);
             if (FAILED(hr) || !factory2)
             {
                 AppLog("QueryInterface IDXGIFactory2 failed hr=0x%08X", static_cast<unsigned>(hr));
@@ -184,8 +221,15 @@ float4 PSMain(VSOut i) : SV_TARGET {
             scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
             hr = factory2->CreateSwapChainForHwnd(m_device, hwnd, &scDesc, nullptr, nullptr, &m_swapChain);
-            factory2->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
-            SafeRelease(factory2);
+            if (SUCCEEDED(hr))
+            {
+                HRESULT hrAssoc = factory2->MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+                if (FAILED(hrAssoc))
+                {
+                    AppLog("MakeWindowAssociation failed hr=0x%08X", static_cast<unsigned>(hrAssoc));
+                }
+            }
+            censor_ipc::SafeRelease(factory2);
             if (FAILED(hr) || !m_swapChain)
             {
                 AppLog("CreateSwapChainForHwnd failed hr=0x%08X", static_cast<unsigned>(hr));
@@ -220,16 +264,16 @@ float4 PSMain(VSOut i) : SV_TARGET {
             if (m_hNewFrame) SetEvent(m_hNewFrame);
             if (m_thread.joinable()) m_thread.join();
 
-            SafeRelease(m_srv);
-            SafeRelease(m_sharedTex);
-            SafeRelease(m_sampler);
-            SafeRelease(m_ps);
-            SafeRelease(m_vs);
-            SafeRelease(m_rtvLinear);
-            SafeRelease(m_rtvSrgb);
-            SafeRelease(m_swapChain);
-            SafeRelease(m_context);
-            SafeRelease(m_device);
+            censor_ipc::SafeRelease(m_srv);
+            censor_ipc::SafeRelease(m_sharedTex);
+            censor_ipc::SafeRelease(m_sampler);
+            censor_ipc::SafeRelease(m_ps);
+            censor_ipc::SafeRelease(m_vs);
+            censor_ipc::SafeRelease(m_rtvLinear);
+            censor_ipc::SafeRelease(m_rtvSrgb);
+            censor_ipc::SafeRelease(m_swapChain);
+            censor_ipc::SafeRelease(m_context);
+            censor_ipc::SafeRelease(m_device);
         }
 
     private:
@@ -260,21 +304,21 @@ float4 PSMain(VSOut i) : SV_TARGET {
             if (FAILED(D3DCompile(kShaderSrc, std::strlen(kShaderSrc), nullptr, nullptr, nullptr, "VSMain", "vs_5_0", 0, 0, &vsBlob, &errBlob)))
             {
                 AppLog("VS compile failed: %s", errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "?");
-                SafeRelease(errBlob);
+                censor_ipc::SafeRelease(errBlob);
                 return false;
             }
             if (FAILED(D3DCompile(kShaderSrc, std::strlen(kShaderSrc), nullptr, nullptr, nullptr, "PSMain", "ps_5_0", 0, 0, &psBlob, &errBlob)))
             {
                 AppLog("PS compile failed: %s", errBlob ? static_cast<const char*>(errBlob->GetBufferPointer()) : "?");
-                SafeRelease(vsBlob);
-                SafeRelease(errBlob);
+                censor_ipc::SafeRelease(vsBlob);
+                censor_ipc::SafeRelease(errBlob);
                 return false;
             }
 
             HRESULT hr1 = m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_vs);
             HRESULT hr2 = m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_ps);
-            SafeRelease(vsBlob);
-            SafeRelease(psBlob);
+            censor_ipc::SafeRelease(vsBlob);
+            censor_ipc::SafeRelease(psBlob);
             if (FAILED(hr1) || FAILED(hr2))
                 return false;
 
@@ -287,22 +331,34 @@ float4 PSMain(VSOut i) : SV_TARGET {
             return SUCCEEDED(m_device->CreateSamplerState(&sd, &m_sampler));
         }
 
-        void EnsureSharedView()
+        bool EnsureSharedView()
         {
             const uint64_t hVal = m_state->sharedRelayHandle;
-            if (hVal == 0 || hVal == m_openedHandle)
-                return;
+            if (hVal == 0)
+            {
+                censor_ipc::SafeRelease(m_srv);
+                censor_ipc::SafeRelease(m_sharedTex);
+                m_openedHandle = 0;
+                return false;
+            }
+            if (hVal == m_openedHandle && m_sharedTex && m_srv)
+                return true;
 
-            SafeRelease(m_srv);
-            SafeRelease(m_sharedTex);
+            censor_ipc::SafeRelease(m_srv);
+            censor_ipc::SafeRelease(m_sharedTex);
             m_openedHandle = 0;
 
             HANDLE hShared = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(hVal));
             HRESULT hr = m_device->OpenSharedResource(hShared, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&m_sharedTex));
             if (FAILED(hr) || !m_sharedTex)
             {
-                AppLog("OpenSharedResource(0x%llX) failed hr=0x%08X", static_cast<unsigned long long>(hVal), static_cast<unsigned>(hr));
-                return;
+                m_openFails++;
+                if (m_openFails <= 5 || m_openFails % 120 == 0)
+                {
+                    AppLog("OpenSharedResource(0x%llX) failed hr=0x%08X (count=%llu)",
+                        static_cast<unsigned long long>(hVal), static_cast<unsigned>(hr), static_cast<unsigned long long>(m_openFails));
+                }
+                return false;
             }
 
             D3D11_TEXTURE2D_DESC td{};
@@ -316,12 +372,19 @@ float4 PSMain(VSOut i) : SV_TARGET {
             hr = m_device->CreateShaderResourceView(m_sharedTex, &srvDesc, &m_srv);
             if (FAILED(hr))
             {
-                AppLog("CreateShaderResourceView failed hr=0x%08X (fmt=%u)", static_cast<unsigned>(hr), static_cast<unsigned>(td.Format));
-                SafeRelease(m_sharedTex);
-                return;
+                m_openFails++;
+                if (m_openFails <= 5 || m_openFails % 120 == 0)
+                {
+                    AppLog("CreateShaderResourceView failed hr=0x%08X (fmt=%u, count=%llu)",
+                        static_cast<unsigned>(hr), static_cast<unsigned>(td.Format), static_cast<unsigned long long>(m_openFails));
+                }
+                censor_ipc::SafeRelease(m_sharedTex);
+                return false;
             }
+            m_openFails = 0;
             m_openedHandle = hVal;
             AppLog("Opened shared relay texture 0x%llX (%ux%u fmt=%u)", static_cast<unsigned long long>(hVal), td.Width, td.Height, static_cast<unsigned>(td.Format));
+            return true;
         }
 
         void RenderLoop()
@@ -337,27 +400,48 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
             uint64_t drawnFrames = 0;
             uint64_t lockFails = 0;
-            uint64_t lastDrawnSeq = 0;
+            uint64_t presentFails = 0;
+            int64_t lastDrawnSeq = 0;
             while (!m_exiting)
             {
                 // Draw immediately if a newer frame arrived while we were presenting
-                if (m_state->frameSeq == lastDrawnSeq)
+                if (InterlockedCompareExchange64(&m_state->frameSeq, 0, 0) == lastDrawnSeq)
                 {
-                    WaitForSingleObject(m_hNewFrame, 50);
+                    if (m_hParentProcess)
+                    {
+                        HANDLE waits[2] = {m_hNewFrame, m_hParentProcess};
+                        WaitForMultipleObjects(2, waits, FALSE, 50);
+                    }
+                    else
+                    {
+                        WaitForSingleObject(m_hNewFrame, 50);
+                    }
                 }
-                if (m_exiting || m_state->shutdown)
+                if (m_exiting || InterlockedCompareExchange(&m_state->shutdown, 0, 0) != 0)
                 {
                     PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
                     break;
                 }
+                if (m_hParentProcess && WaitForSingleObject(m_hParentProcess, 0) == WAIT_OBJECT_0)
+                {
+                    AppLog("Parent driver process exited; closing presenter");
+                    PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
+                    break;
+                }
 
-                const uint64_t curSeq = m_state->frameSeq;
+                const int64_t curSeq = InterlockedCompareExchange64(&m_state->frameSeq, 0, 0);
                 if (curSeq == lastDrawnSeq)
                     continue;
 
-                EnsureSharedView();
-                if (!m_sharedTex || !m_srv)
+                if (!EnsureSharedView())
+                {
+                    // Back off so a persistent shared-handle open failure does not spin 100% CPU
+                    if (m_hParentProcess)
+                        WaitForSingleObject(m_hParentProcess, 25);
+                    else
+                        Sleep(25);
                     continue;
+                }
 
                 IDXGIKeyedMutex* km = nullptr;
                 bool locked = false;
@@ -396,20 +480,46 @@ float4 PSMain(VSOut i) : SV_TARGET {
                     m_context->PSSetShaderResources(0, 1, nullSrv);
                     m_context->Flush();
 
-                    if (locked && km) km->ReleaseSync(0);
+                    bool relOk = true;
+                    if (locked && km)
+                    {
+                        HRESULT hrRel = km->ReleaseSync(0);
+                        if (FAILED(hrRel))
+                        {
+                            relOk = false;
+                            AppLog("ReleaseSync failed hr=0x%08X; resetting shared texture view", static_cast<unsigned>(hrRel));
+                            censor_ipc::SafeRelease(m_srv);
+                            censor_ipc::SafeRelease(m_sharedTex);
+                            m_openedHandle = 0;
+                        }
+                    }
 
                     // Present immediately with FLIP_DISCARD so DWM picks the newest frame at scanout
-                    m_swapChain->Present(0, 0);
-                    lastDrawnSeq = curSeq;
-                    SampleVsyncTimestamp();
-
-                    drawnFrames++;
-                    if (drawnFrames == 1 || drawnFrames % 600 == 0)
-                        AppLog("Drawn frame #%llu", static_cast<unsigned long long>(drawnFrames));
+                    if (relOk)
+                    {
+                        HRESULT hrPresent = m_swapChain->Present(0, 0);
+                        if (SUCCEEDED(hrPresent))
+                        {
+                            lastDrawnSeq = curSeq;
+                            SampleVsyncTimestamp();
+                            drawnFrames++;
+                            if (drawnFrames == 1 || drawnFrames % 600 == 0)
+                                AppLog("Drawn frame #%llu", static_cast<unsigned long long>(drawnFrames));
+                        }
+                        else
+                        {
+                            presentFails++;
+                            if (presentFails <= 5 || presentFails % 120 == 0)
+                                AppLog("SwapChain Present failed hr=0x%08X (count=%llu)", static_cast<unsigned>(hrPresent), static_cast<unsigned long long>(presentFails));
+                        }
+                    }
                 }
-                SafeRelease(km);
+                censor_ipc::SafeRelease(km);
             }
-            AppLog("RenderLoop exiting (drawn=%llu lockFails=%llu)", static_cast<unsigned long long>(drawnFrames), static_cast<unsigned long long>(lockFails));
+            AppLog("RenderLoop exiting (drawn=%llu lockFails=%llu presentFails=%llu)",
+                static_cast<unsigned long long>(drawnFrames),
+                static_cast<unsigned long long>(lockFails),
+                static_cast<unsigned long long>(presentFails));
         }
 
         void SampleVsyncTimestamp()
@@ -435,6 +545,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
         censor_ipc::SharedDisplayState* m_state = nullptr;
         HANDLE m_hNewFrame = nullptr;
         HANDLE m_hTimingMutex = nullptr;
+        HANDLE m_hParentProcess = nullptr;
 
         ID3D11Device* m_device = nullptr;
         ID3D11DeviceContext* m_context = nullptr;
@@ -446,6 +557,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
         ID3D11SamplerState* m_sampler = nullptr;
 
         uint64_t m_openedHandle = 0;
+        uint64_t m_openFails = 0;
         ID3D11Texture2D* m_sharedTex = nullptr;
         ID3D11ShaderResourceView* m_srv = nullptr;
         bool m_srcIsSrgb = false;
@@ -453,35 +565,64 @@ float4 PSMain(VSOut i) : SV_TARGET {
         std::atomic<bool> m_exiting{false};
         std::thread m_thread;
     };
+
+    std::wstring ParseArgValue(const wchar_t* cmdLine, const wchar_t* flag)
+    {
+        if (!cmdLine || !flag) return L"";
+        const wchar_t* pos = wcsstr(cmdLine, flag);
+        if (!pos) return L"";
+        pos += wcslen(flag);
+        while (*pos == L' ' || *pos == L'\t') ++pos;
+        const wchar_t* end = pos;
+        while (*end && *end != L' ' && *end != L'\t') ++end;
+        return std::wstring(pos, static_cast<size_t>(end - pos));
+    }
 }
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int)
 {
     SetProcessDPIAware();
     OpenLog();
     AppLog("censor_display starting...");
 
-    HANDLE hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, censor_ipc::kSharedMemName);
+    const std::wstring sessionSuffix = ParseArgValue(lpCmdLine, L"--session");
+    const std::wstring parentPidStr = ParseArgValue(lpCmdLine, L"--parent-pid");
+    const DWORD parentPid = parentPidStr.empty() ? 0 : static_cast<DWORD>(wcstoul(parentPidStr.c_str(), nullptr, 10));
+    HANDLE hParentProcess = (parentPid != 0) ? OpenProcess(SYNCHRONIZE, FALSE, parentPid) : nullptr;
+    const censor_ipc::IpcNames ipcNames = censor_ipc::MakeIpcNames(sessionSuffix);
+
+    HANDLE hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, ipcNames.sharedMem.c_str());
     if (!hMap)
+    {
+        AppLog("OpenFileMappingW failed (%lu)", GetLastError());
+        if (hParentProcess) CloseHandle(hParentProcess);
+        if (g_logFile) fclose(g_logFile);
         return 1;
+    }
 
     auto* state = static_cast<censor_ipc::SharedDisplayState*>(
         MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(censor_ipc::SharedDisplayState)));
     if (!state || state->magic != censor_ipc::kStateMagic)
     {
+        AppLog("Invalid shared display state");
         if (state) UnmapViewOfFile(state);
         CloseHandle(hMap);
+        if (hParentProcess) CloseHandle(hParentProcess);
+        if (g_logFile) fclose(g_logFile);
         return 2;
     }
 
-    HANDLE hNewFrame = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, censor_ipc::kNewFrameEventName);
-    HANDLE hMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, censor_ipc::kTimingMutexName);
+    HANDLE hNewFrame = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, ipcNames.newFrameEvent.c_str());
+    HANDLE hMutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, ipcNames.timingMutex.c_str());
     if (!hNewFrame || !hMutex)
     {
+        AppLog("Failed to open sync objects (%lu)", GetLastError());
         if (hNewFrame) CloseHandle(hNewFrame);
         if (hMutex) CloseHandle(hMutex);
         UnmapViewOfFile(state);
         CloseHandle(hMap);
+        if (hParentProcess) CloseHandle(hParentProcess);
+        if (g_logFile) fclose(g_logFile);
         return 3;
     }
 
@@ -491,14 +632,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = L"CensorVRDisplayClass";
-    RegisterClassExW(&wc);
+    if (!RegisterClassExW(&wc))
+    {
+        AppLog("RegisterClassExW failed (%lu)", GetLastError());
+        CloseHandle(hNewFrame);
+        CloseHandle(hMutex);
+        UnmapViewOfFile(state);
+        CloseHandle(hMap);
+        if (hParentProcess) CloseHandle(hParentProcess);
+        if (g_logFile) fclose(g_logFile);
+        return 4;
+    }
 
     // Borderless window (NOT WS_EX_TOPMOST) so Pure Vision Overlay can render on top of it
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
         L"Censor VR Display",
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         state->displayX,
         state->displayY,
         static_cast<int>(state->displayW),
@@ -510,23 +661,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
 
     if (!hwnd)
     {
+        AppLog("CreateWindowExW failed (%lu)", GetLastError());
         CloseHandle(hNewFrame);
         CloseHandle(hMutex);
         UnmapViewOfFile(state);
         CloseHandle(hMap);
+        if (hParentProcess) CloseHandle(hParentProcess);
+        if (g_logFile) fclose(g_logFile);
         return 4;
     }
 
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
     PresenterApp app;
-    if (!app.Init(hwnd, state, hNewFrame, hMutex))
+    if (!app.Init(hwnd, state, hNewFrame, hMutex, hParentProcess))
     {
         DestroyWindow(hwnd);
         CloseHandle(hNewFrame);
         CloseHandle(hMutex);
         UnmapViewOfFile(state);
         CloseHandle(hMap);
+        if (hParentProcess) CloseHandle(hParentProcess);
+        if (g_logFile) fclose(g_logFile);
         return 5;
     }
 
@@ -544,6 +700,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int)
     AppLog("censor_display exiting cleanly");
     if (g_logFile) fclose(g_logFile);
     timeEndPeriod(1);
+    if (hParentProcess) CloseHandle(hParentProcess);
     CloseHandle(hNewFrame);
     CloseHandle(hMutex);
     UnmapViewOfFile(state);

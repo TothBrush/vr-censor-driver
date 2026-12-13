@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cstdint>
+#include <string>
 
 namespace censor_ipc
 {
@@ -10,6 +11,12 @@ namespace censor_ipc
     static constexpr const wchar_t* kSharedMemName = L"Local\\CensorVRDisplay_State_v1";
     static constexpr const wchar_t* kNewFrameEventName = L"Local\\CensorVRDisplay_NewFrame_v1";
     static constexpr const wchar_t* kTimingMutexName = L"Local\\CensorVRDisplay_TimingMutex_v1";
+
+    static constexpr uint32_t kDefaultDisplayWidth = 2880;
+    static constexpr uint32_t kDefaultDisplayHeight = 1600;
+    static constexpr uint32_t kDefaultRefreshHz = 90;
+    static constexpr float kDefaultAdditionalLatencySec = 0.002f;
+    static constexpr uint32_t kFlushTextureSize = 32;
 
     struct SharedDisplayState
     {
@@ -30,23 +37,55 @@ namespace censor_ipc
         uint32_t texFormat;
 
         volatile LONG shutdown;
-        volatile uint64_t frameSeq;
+        volatile LONG64 frameSeq;
 
         // Updated by censor_display.exe from Monitor DXGI frame statistics
         volatile double lastVsyncSec;
     };
 
+    template <typename T>
+    inline void SafeRelease(T*& ptr)
+    {
+        if (ptr)
+        {
+            ptr->Release();
+            ptr = nullptr;
+        }
+    }
+
+    struct IpcNames
+    {
+        std::wstring sharedMem;
+        std::wstring newFrameEvent;
+        std::wstring timingMutex;
+    };
+
+    inline IpcNames MakeIpcNames(const std::wstring& sessionSuffix)
+    {
+        if (sessionSuffix.empty())
+        {
+            return {kSharedMemName, kNewFrameEventName, kTimingMutexName};
+        }
+        return {
+            std::wstring(kSharedMemName) + L"_" + sessionSuffix,
+            std::wstring(kNewFrameEventName) + L"_" + sessionSuffix,
+            std::wstring(kTimingMutexName) + L"_" + sessionSuffix,
+        };
+    }
+
     inline uint64_t QueryQpcNow()
     {
         LARGE_INTEGER li{};
-        QueryPerformanceCounter(&li);
+        if (!QueryPerformanceCounter(&li) || li.QuadPart < 0)
+            return 0;
         return static_cast<uint64_t>(li.QuadPart);
     }
 
     inline uint64_t QueryQpcFreq()
     {
         LARGE_INTEGER li{};
-        QueryPerformanceFrequency(&li);
+        if (!QueryPerformanceFrequency(&li) || li.QuadPart <= 0)
+            return 0;
         return static_cast<uint64_t>(li.QuadPart);
     }
 

@@ -13,15 +13,23 @@ if not errorlevel 1 goto :have_cl
 
 set "VCVARS="
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-set "VS18_VCVARS=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-set "VS22_VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 if exist "%VSWHERE%" (
     for /f "usebackq delims=" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
         if exist "%%I\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%%I\VC\Auxiliary\Build\vcvars64.bat"
     )
 )
-if not defined VCVARS if exist "%VS18_VCVARS%" set "VCVARS=%VS18_VCVARS%"
-if not defined VCVARS if exist "%VS22_VCVARS%" set "VCVARS=%VS22_VCVARS%"
+if not defined VCVARS (
+    for %%Y in (18 2022) do (
+        for %%E in (Community Professional Enterprise BuildTools) do (
+            if not defined VCVARS if exist "C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat" (
+                set "VCVARS=C:\Program Files\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat"
+            )
+            if not defined VCVARS if exist "C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat" (
+                set "VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\%%Y\%%E\VC\Auxiliary\Build\vcvars64.bat"
+            )
+        )
+    )
+)
 if not defined VCVARS (
     echo Could not find vcvars64.bat. Install Visual Studio C++ Build Tools ^(x64^).
     exit /b 1
